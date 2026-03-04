@@ -1,6 +1,7 @@
 import { store } from "@/lib/storage";
 import { GLMStreamAssembler, parseSSEJsonLines } from "@/lib/glm-stream";
 import { OpenAIStreamAssembler } from "@/lib/openai-stream";
+import { MiniMaxStreamAssembler } from "@/lib/minimax-stream";
 
 import { AgentEventBus } from "./event-bus";
 import { createDeferred, safeJsonParse } from "./utils";
@@ -116,6 +117,54 @@ function mapOpenRouterMessages(history: HistoryMessage[]): Array<Record<string, 
 
     return mapped;
   });
+}
+
+/**
+ * 为 MiniMax 映射消息：合并连续的 system 消息
+ * MiniMax 不支持多个连续的 system 消息
+ */
+function mapMinimaxMessages(history: HistoryMessage[]): Array<Record<string, unknown>> {
+  const result: Array<Record<string, unknown>> = [];
+  let pendingSystemContent: string[] = [];
+
+  const flushSystemMessages = () => {
+    if (pendingSystemContent.length > 0) {
+      result.push({
+        role: "system",
+        content: pendingSystemContent.join("\n\n"),
+      });
+      pendingSystemContent = [];
+    }
+  };
+
+  for (const msg of history) {
+    if (msg.role === "tool") {
+      flushSystemMessages();
+      result.push(msg);
+      continue;
+    }
+
+    const { reasoning_content, ...rest } = msg as Exclude<HistoryMessage, { role: "tool" }>;
+
+    if (msg.role === "system") {
+      // 收集 system 消息
+      pendingSystemContent.push(msg.content);
+    } else {
+      // 遇到非 system 消息，先刷新累积的 system 消息
+      flushSystemMessages();
+
+      const mapped: Record<string, unknown> = { ...rest };
+      if (msg.role === "assistant" && reasoning_content) {
+        mapped.reasoning = reasoning_content;
+      }
+      result.push(mapped);
+    }
+  }
+
+  // 处理末尾的 system 消息
+  flushSystemMessages();
+
+  return result;
 }
 
 // ------------------------------------
@@ -380,16 +429,17 @@ function getGlmConfig() {
 }
 
 /** 可用的 LLM 提供商 */
-type LlmProvider = "glm" | "openrouter";
+type LlmProvider = "glm" | "openrouter" | "minimax";
 
 /**
  * 根据环境变量判断使用哪个 LLM 提供商。
  *
- * 默认使用 "glm"，支持 openrouter、open-router 或 or 的缩写。
+ * 默认使用 "glm"，支持 openrouter、open-router 或 or 的缩写，以及 minimax、mm 的缩写。
  */
 function getLlmProvider(): LlmProvider {
   const raw = (process.env.LLM_PROVIDER ?? "glm").toLowerCase();
   if (raw === "openrouter" || raw === "open-router" || raw === "or") return "openrouter";
+  if (raw === "minimax" || raw === "mm") return "minimax";
   return "glm";
 }
 
@@ -417,6 +467,19 @@ function getOpenRouterConfig() {
   }
 
   return { apiKey, baseUrl, model, httpReferer, appTitle };
+}
+
+/** MiniMax 的配置 */
+function getMinimaxConfig() {
+  const apiKey = process.env.MINIMAX_API_KEY ?? "";
+  const baseUrl = process.env.MINIMAX_BASE_URL ?? "https://api.minimaxi.com/v1";
+  const model = process.env.MINIMAX_MODEL ?? "MiniMax-M2.5";
+
+  if (!apiKey) {
+    throw new Error("Missing MINIMAX_API_KEY");
+  }
+
+  return { apiKey, baseUrl, model };
 }
 
 // ------------------------------------
@@ -1269,6 +1332,9 @@ class AgentRunner {
     if (provider === "openrouter") {
       return this.callOpenRouterStreaming(history, ctx);
     }
+    if (provider === "minimax") {
+      return this.callMinimaxStreaming(history, ctx);
+    }
     return this.callGlmStreaming(history, ctx);
   }
 
@@ -1330,6 +1396,173 @@ class AgentRunner {
     }
 
     // 解析 SSE 流
+    const assembler = new OpenAIStreamAssembler();
+    let prev = assembler.snapshot();
+    let assistantText = "";
+    let assistantThinking = "";
+
+    for await (const evt of parseSSEJsonLines(upstream.body)) {
+      const state = assembler.push(evt as any);
+
+      // 计算差量
+      const reasoningDelta = state.reasoningContent.slice(prev.reasoningContent.length);
+      const contentDelta = state.content.slice(prev.content.length);
+      const toolCallDeltas = extractToolCallDeltas(evt as any, prev, state);
+
+      // 推送 reasoning 变化
+      if (reasoningDelta) {
+        assistantThinking += reasoningDelta;
+        this.bus.emit(this.agentId, {
+          event: "agent.stream",
+          data: { kind: "reasoning", delta: reasoningDelta },
+        });
+        void appendAgentStreamEvent({
+          agentId: this.agentId,
+          round: ctx.round,
+          kind: "reasoning",
+          delta: reasoningDelta,
+        });
+      }
+
+      // 推送 content 变化
+      if (contentDelta) {
+        assistantText += contentDelta;
+        this.bus.emit(this.agentId, {
+          event: "agent.stream",
+          data: { kind: "content", delta: contentDelta },
+        });
+        void appendAgentStreamEvent({
+          agentId: this.agentId,
+          round: ctx.round,
+          kind: "content",
+          delta: contentDelta,
+        });
+      }
+
+      // 推送工具调用变化
+      for (const delta of toolCallDeltas) {
+        this.bus.emit(this.agentId, {
+          event: "agent.stream",
+          data: {
+            kind: "tool_calls",
+            delta: delta.delta,
+            tool_call_id: delta.tool_call_id,
+            tool_call_name: delta.tool_call_name,
+          },
+        });
+        void appendAgentStreamEvent({
+          agentId: this.agentId,
+          round: ctx.round,
+          kind: "tool_calls",
+          delta: delta.delta,
+          tool_call_id: delta.tool_call_id,
+          tool_call_name: delta.tool_call_name,
+        });
+      }
+
+      prev = state;
+    }
+
+    // 完成事件
+    this.bus.emit(this.agentId, {
+      event: "agent.done",
+      data: { finishReason: prev.finishReason ?? undefined },
+    });
+    void appendAgentStreamEvent({
+      agentId: this.agentId,
+      round: ctx.round,
+      kind: "done",
+      finishReason: prev.finishReason ?? null,
+    });
+    getWorkspaceUIBus().emit(ctx.workspaceId, {
+      event: "ui.agent.llm.done",
+      data: {
+        workspaceId: ctx.workspaceId,
+        agentId: this.agentId,
+        groupId: ctx.groupId,
+        round: ctx.round,
+        finishReason: prev.finishReason ?? undefined,
+      },
+    });
+
+    const finalState = assembler.snapshot();
+
+    // 保存 token 计数
+    if (finalState.usage && finalState.usage.totalTokens > 0) {
+      try {
+        await store.setGroupContextTokens({
+          groupId: ctx.groupId,
+          tokens: finalState.usage.totalTokens,
+        });
+      } catch {
+        // Best effort - don't fail if token tracking fails
+      }
+    }
+
+    return {
+      assistantText,
+      assistantThinking,
+      toolCalls: (finalState.toolCalls ?? []) as ToolCall[],
+      finishReason: finalState.finishReason,
+    };
+  }
+
+  /** MiniMax 的流式调用实现 (OpenAI 兼容格式) */
+  private async callMinimaxStreaming(
+    history: HistoryMessage[],
+    ctx: { workspaceId: UUID; groupId: UUID; round: number }
+  ) {
+    const { apiKey, baseUrl, model } = getMinimaxConfig();
+
+    // 通知 UI 开始
+    getWorkspaceUIBus().emit(ctx.workspaceId, {
+      event: "ui.agent.llm.start",
+      data: {
+        workspaceId: ctx.workspaceId,
+        agentId: this.agentId,
+        groupId: ctx.groupId,
+        round: ctx.round,
+      },
+    });
+    void appendAgentStreamEvent({
+      agentId: this.agentId,
+      round: ctx.round,
+      kind: "start",
+    });
+
+    const tools = await getAgentTools();
+    const payload: Record<string, unknown> = {
+      model,
+      messages: mapMinimaxMessages(history),
+      stream: true,
+    };
+    if (tools.length > 0) {
+      payload.tools = tools;
+      payload.tool_choice = "auto";
+    }
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    };
+
+    const requestBody = JSON.stringify(payload);
+    void appendAgentLlmRequestRaw({ agentId: this.agentId, body: requestBody });
+
+    // 发送请求到 MiniMax (自动拼接 /chat/completions)
+    const url = baseUrl.endsWith("/chat/completions") ? baseUrl : `${baseUrl}/chat/completions`;
+    const upstream = await fetch(url, {
+      method: "POST",
+      headers,
+      body: requestBody,
+    });
+
+    if (!upstream.ok || !upstream.body) {
+      const text = await upstream.text().catch(() => "");
+      throw new Error(`MiniMax upstream error: ${upstream.status} ${text}`);
+    }
+
+    // 解析 SSE 流 (OpenAI 兼容格式)
     const assembler = new OpenAIStreamAssembler();
     let prev = assembler.snapshot();
     let assistantText = "";

@@ -24,10 +24,21 @@
             ],
             "disabled": false
         },
-            "PrimeMatrixData-http": {
-                "type": "http",
-      "url": "https://mcp.yidian.cn/mcp/16d05fda79166fdc7e1a0c5a8584ad5d"
-    }
-
+        "openchrome": {
+            "description": "OpenChrome - Local browser automation MCP server",
+            "type": "stdio",
+            "command": "npx",
+            "args": [
+                "-y",
+                "openchrome-mcp@latest",
+                "serve",
+                "--auto-launch",
+                "--persist-storage"
+            ]
+        },
+        "PrimeMatrixData-http": {
+            "type": "http",
+            "url": "https://mcp.yidian.cn/mcp/16d05fda79166fdc7e1a0c5a8584ad5d"
+        }
     }
 }
